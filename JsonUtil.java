@@ -1,81 +1,38 @@
-import com.fasterxml.jackson.core.json.JsonWriteFeature;
-import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.*;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
-
+import ru.luk.virtazs.log.ClientLogger;
 
 import java.io.IOException;
 import java.io.StringReader;
-import java.lang.reflect.Type;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class JsonUtil {
 
-    private static final ObjectMapper objectMapper = new ObjectMapper()
-            .setPropertyNamingStrategy(PropertyNamingStrategies.LOWER_CAMEL_CASE)
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
-            .configure(JsonWriteFeature.ESCAPE_NON_ASCII.mappedFeature(), false);
-
-    private static final Gson prettyGson = new GsonBuilder()
-            .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
-            .serializeNulls()
-            .setPrettyPrinting()
-            .create();
-
     private static final Gson gson = new Gson();
-
-    public static String getFieldValue(String json, String key) {
-        JsonElement element = JsonParser.parseString(json);
-        return findValue(element, key);
-    }
-
-    public static String getFieldValueLanient(String json, String key) {
-        JsonElement element = JsonParser.parseString(json);
-        JsonObject obj = element.getAsJsonObject();
-
-        if (obj.has(key)) {
-            JsonElement value = obj.get(key);
-
-            if (value.isJsonObject() || value.isJsonArray()) {
-                return value.toString();
-            } else if(value.isJsonNull()) {
-                return null;
-            }else{
-                return value.getAsString();
-            }
-        }
-        return null;
-    }
-
-    public static String pojoToJsonPretty(Object obj) {
-        return prettyGson.toJson(obj);
-    }
-
-    public static String jsonToJsonPretty(String uglyJson) {
-        return prettyGson.toJson(JsonParser.parseString(uglyJson));
-    }
-
-    public static <T> T jsonToPojoJackson(String json, Class<T> cls) {
-        try {
-            return objectMapper.readValue(json, cls);
-        } catch (Exception e) {
-            e.printStackTrace();
-            return null;
-        }
-    }
+    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final String jsonParserErr = "[Json parser]: ERROR: ";
 
     public static <T> T jsonToPojo(String json, Class<T> cls) {
         try{
             return gson.fromJson(json, cls);
         }catch (JsonSyntaxException e){
-            ClientLogger.log("Couldn't parse json into class " + cls.getName() + "\n" + json);
+            ClientLogger.log(jsonParserErr + "Couldn't parse json into class " + cls.getName() + "\n" + json);
+        }
+        return null;
+    }
+
+    public static String flattenJson(String json) {
+        try{
+            return mapper.writeValueAsString(
+                    mapper.readTree(json)
+            );
+        }catch (Exception e){
+
+            ClientLogger.log(jsonParserErr + e.getMessage());
         }
         return null;
     }
@@ -84,99 +41,103 @@ public class JsonUtil {
         return gson.toJson(obj);
     }
 
+    private static void insertNewValue(JsonObject jsonObject, String key, Object newValue) {
+        if (newValue == null) {
+            jsonObject.addProperty(key, (String) null);
+        } else if (newValue instanceof Number number) {
+            jsonObject.addProperty(key, number);
+        } else if (newValue instanceof Boolean b) {
+            jsonObject.addProperty(key, b);
+        } else if (newValue instanceof Character c) {
+            jsonObject.addProperty(key, c);
+        } else {
+            jsonObject.addProperty(key, String.valueOf(newValue));
+        }
+    }
 
-    public static String replaceValues(String json, Map<String, Object> keyValue) {
-        JsonElement element = JsonParser.parseString(json);
-        keyValue.forEach((key, value) -> updateValue(element, key, value));
-        return element.toString();
+    public static String getFieldValue(String json, String targetKey) {
+        try (JsonReader reader = new JsonReader(new StringReader(json))) {
+            return findInValue(reader, targetKey);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String findInValue(JsonReader reader, String targetKey) throws IOException {
+        JsonToken token = reader.peek();
+
+        if (token == JsonToken.BEGIN_OBJECT) {
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if (name.equals(targetKey)) {
+                    return readSimpleValue(reader);
+                }
+                String found = findInValue(reader, targetKey);
+                if (found != null) {
+                    return found;
+                }
+            }
+            reader.endObject();
+
+        } else if (token == JsonToken.BEGIN_ARRAY) {
+            reader.beginArray();
+            while (reader.hasNext()) {
+                String found = findInValue(reader, targetKey);
+                if (found != null) {
+                    return found;
+                }
+            }
+            reader.endArray();
+
+        } else {
+            reader.skipValue();
+        }
+        return null;
+    }
+
+    private static String readSimpleValue(JsonReader reader) throws IOException {
+        JsonToken token = reader.peek();
+        return switch (token) {
+            case STRING -> reader.nextString();
+            case NUMBER -> reader.nextString();
+            case BOOLEAN -> Boolean.toString(reader.nextBoolean());
+            case NULL -> {
+                reader.nextNull();
+                yield null;
+            }
+            default -> {
+                reader.skipValue();
+                yield null;
+            }
+        };
     }
 
     public static String replaceValue(String json, String key, Object newValue) {
-        JsonElement element = JsonParser.parseString(json);
-        updateValue(element, key, newValue);
-        return element.toString();
-    }
-
-    private static void updateValue(JsonElement element, String key, Object newValue) {
-        if (element.isJsonObject()) {
-            JsonObject jsonObject = element.getAsJsonObject();
-            if (jsonObject.has(key)) {
-                insertNewValue(jsonObject, key, newValue);
-            }
-
-            JsonObject myJsonObject = gson.fromJson(jsonObject, JsonObject.class);
-            for (Map.Entry<String, JsonElement> entry : myJsonObject.entrySet()) {
-                updateValue(entry.getValue(), key, newValue);
-            }
-
-        } else if (element.isJsonArray()) {
-            for (JsonElement arrayElement : element.getAsJsonArray()) {
-                updateValue(arrayElement, key, newValue);
-            }
+        try {
+            JsonNode root = mapper.readTree(json);
+            replaceValueInNode(root, key, newValue);
+            return mapper.writeValueAsString(root);
+        } catch (Exception e) {
+            return json;
         }
     }
 
-    public static String getJsonArray(String source, String key) {
-        JsonObject jsonObject = JsonParser.parseString(source).getAsJsonObject();
-
-        JsonArray newArray = null;
-        try{
-            newArray = jsonObject.get(key).getAsJsonArray();
-
-        }catch (NullPointerException e){
-            return jsonObject.get(key).toString();
-        }
-        return newArray.toString();
-    }
-
-    private static void insertNewValue(JsonObject jsonObject, String key, Object newValue) {
-        if (newValue instanceof String) {
-            jsonObject.addProperty(key, (String) newValue);
-        } else if (newValue instanceof Number) {
-            jsonObject.addProperty(key, (Number) newValue);
-        } else if (newValue instanceof Boolean) {
-            jsonObject.addProperty(key, (Boolean) newValue);
-        } else if (newValue == null) {
-            jsonObject.add(key, JsonNull.INSTANCE);
-        } else if (newValue instanceof JsonArray) {
-            jsonObject.add(key, (JsonArray) newValue);
-        }
-    }
-
-    private static String findValue(JsonElement element, String key) {
-        String result = null;
-        if (element.isJsonObject()) {
-            JsonObject jsonObject = element.getAsJsonObject();
-            if (jsonObject.has(key)) {
-                result = jsonObject.get(key).toString().replace("\"", "");
-            }
-
-            for (String innerKey : jsonObject.keySet()) {
-                String innerResult = findValue(jsonObject.get(innerKey), key);
-                if (innerResult != null) {
-                    return innerResult;
+    private static void replaceValueInNode(JsonNode node, String key, Object newValue) {
+        if (node.isObject()) {
+            ObjectNode obj = (ObjectNode) node;
+            if (obj.has(key)) {
+                if (newValue instanceof Number) {
+                    obj.put(key, ((Number) newValue).longValue());
+                } else if (newValue instanceof Boolean) {
+                    obj.put(key, (Boolean) newValue);
+                } else {
+                    obj.put(key, String.valueOf(newValue));
                 }
             }
-        } else if (element.isJsonArray()) {
-            for (JsonElement arrayElement : element.getAsJsonArray()) {
-                String arrayResult = findValue(arrayElement, key);
-                if (arrayResult != null) {
-                    return arrayResult;
-                }
-            }
-        }
-        return result;
-    }
-
-    private static boolean isArray(String orderFin) {
-        try (JsonReader jsonReader = new JsonReader(new StringReader(orderFin))) {
-            jsonReader.setLenient(true);
-            JsonToken jsonToken = jsonReader.peek();
-
-            return jsonToken == JsonToken.BEGIN_ARRAY || jsonToken == JsonToken.BEGIN_OBJECT;
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+            obj.fields().forEachRemaining(entry -> replaceValueInNode(entry.getValue(), key, newValue));
+        } else if (node.isArray()) {
+            node.forEach(item -> replaceValueInNode(item, key, newValue));
         }
     }
-
 }
